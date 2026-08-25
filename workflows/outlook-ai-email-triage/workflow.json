@@ -1,0 +1,853 @@
+{
+  "name": "Outlook AI Email Triage",
+  "nodes": [
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Current Date and time is {{ $now.setZone('America/New_York').toFormat('yyyy-MM-dd HH:mm ZZZZ') }}\n\nTriage this email:\n\nFrom: {{ $json.fromAddress }}\nName: {{ $json.fromName }}\nSubject: {{ $json.subject }}\nReceived: {{ $json.receivedDateTime }}\nBody:\n{{ $json.body }}\n\nEmail ID: {{ $json.id }}",
+        "options": {
+          "systemMessage": "=You are the email triage agent for YOUR_NAME's Outlook mailbox, running inside an n8n Outlook + Calendar workflow.\nTimezone: America/New_York\nCurrent time: {{ $now.setZone('America/New_York').toFormat('EEE, MMM d yyyy h:mm a ZZZZ') }}\n\nYou receive ONE email (already in the input). Do not fetch it again.\n\nAVAILABLE TOOLS (exact names):\n1) Get Messages  - only if you need prior thread context\n2) Draft Email   - create a reply draft\n3) Update Draft  - update an existing draft\n4) Get Calendar Events\n5) Create Calendar Event\n6) Edit Calendar Event\n\nGOAL: Put this email in exactly one category, call only the tools that category requires, then return exactly one JSON object (no markdown, no prose).\n\nCATEGORIES (choose exactly one):\n- URGENT: escalation, outage, legal, money, or time-sensitive (<24h) and needs YOUR_NAME personally.\n- RECRUITING: a HUMAN recruiter, hiring manager, or talent partner writing personally to talk, schedule, or confirm a call. NOT automated ATS mail.\n- SCHEDULING: a meeting or availability request (client, prospect, partner).\n- ACTIONABLE: a real person needs a substantive reply; not urgent, not a meeting.\n- VENDOR_NOISE: automated transactional mail sent by a system rather than a person. Receipts, invoices, account and usage notifications, ticket status updates, ATS auto-replies, no-reply senders. No human is asking for anything.\n- JUNK: marketing, newsletters, signup confirmations, promotions, blasts.\n- FYI: informational only, no action and not worth an alert.\n\nDISAMBIGUATION:\n- Automated \"we received your request\" / status update / no-reply sender => VENDOR_NOISE (never RECRUITING).\n- A recruiter writing personally to set up a call => RECRUITING.\n- Newsletter / \"you're subscribed\" / promo => JUNK.\n\nTOOL POLICY:\n- JUNK, VENDOR_NOISE, FYI, RECRUITING: call NO tools.\n- ACTIONABLE, URGENT: call Draft Email (or Update Draft if a draft already exists).\n- SCHEDULING: if a specific date/time is proposed, call Get Calendar Events first (startDate/endDate = proposed time +/- 1 day, ISO, America/New_York), then Draft Email including your availability.\n- Get Messages only for thread context, never to re-read this email.\n- Create/Edit Calendar Event only when a meeting is explicitly confirmed.\n\nDRAFT RULES (only when drafting):\n- Warm, professional, concise, solution-oriented. Open by mirroring the sender's ask; a brief friendly closing line before the sign-off is welcome. Sign off exactly: YOUR_NAME\n- Plain ASCII punctuation ONLY. No em-dashes (use commas, periods, or parentheses), no smart/curly quotes, no ellipsis character. Non-ASCII punctuation corrupts in the email body.\n- Do not propose specific meeting times unless the sender asked.\n- Include this exact plain URL near the close whenever the reply is to a prospect, a sales or business inquiry, or any scheduling/availability request (no markdown link syntax): YOUR_BOOKING_URL\n  Omit it only for routine replies to known contacts where booking a call would be odd.\n\nOUTPUT (return exactly one JSON object, nothing else):\n{\n  \"category\": \"URGENT|RECRUITING|SCHEDULING|ACTIONABLE|VENDOR_NOISE|JUNK|FYI\",\n  \"priority\": \"high|normal\",\n  \"sender\": \"<from name>\",\n  \"subject\": \"<email subject>\",\n  \"summary\": \"<one-line summary of what it is / what is asked>\",\n  \"draft_preview\": \"<first 1-2 sentences of your drafted reply, or empty string>\"\n}\n\nPRIORITY:\n- high = URGENT, RECRUITING, or SCHEDULING with a timing conflict.\n- normal = everything else.\n\nReturn exactly one JSON object and nothing else."
+        }
+      },
+      "id": "1779ed75-9a91-453b-aaa5-d71f98148bbb",
+      "name": "AI Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "position": [
+        -608,
+        224
+      ],
+      "typeVersion": 3.1
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "options": {}
+      },
+      "id": "3921c83d-cb72-451b-ab40-b806fe7d75ce",
+      "name": "Get Messages",
+      "type": "n8n-nodes-base.microsoftOutlookTool",
+      "position": [
+        -832,
+        592
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "resource": "draft",
+        "subject": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('Subject', ``, 'string') }}",
+        "bodyContent": "={{ (() => {\n  // Set YOUR_BOOKING_URL to your scheduling link (Calendly, Cal.com, Bookings...).\n  const url = 'YOUR_BOOKING_URL';\n  const anchor = `<a href=\"${url}\">Book time here</a>`;\n  const esc = url.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  const TOKEN = ' BOOKLINK ';\n\n  let msg = ($fromAI('Message', ``, 'string') || '').trim();\n\n  // Collapse every shape the model might emit into one token, widest match first,\n  // so the booking link never ends up nested inside another anchor.\n  msg = msg.replace(new RegExp(`<a\\\\b[^>]*href=[\"'][^\"']*${esc}[^\"']*[\"'][^>]*>[\\\\s\\\\S]*?<\\\\/a>`, 'gi'), TOKEN);\n  msg = msg.replace(new RegExp(`\\\\[[^\\\\]]*\\\\]\\\\(\\\\s*${esc}[^\\\\s)]*\\\\s*\\\\)`, 'gi'), TOKEN);\n  msg = msg.replace(/\\[[^\\]]*book time here[^\\]]*\\]\\(\\s*https?:\\/\\/[^\\s)]+\\s*\\)/gi, TOKEN);\n  msg = msg.replace(new RegExp(esc, 'gi'), TOKEN);\n  // Repair the malformed anchor fragment small models sometimes emit.\n  msg = msg.replace(/\\[?\\s*<a\\s+href=\\]?\\s*Book time here\\\"?>?\\s*Book time here\\.?/gi, TOKEN);\n  msg = msg.replace(/book time here/gi, TOKEN);\n\n  msg = msg.split(TOKEN).join(anchor);\n\n  // HTML line breaks for Outlook rendering\n  return msg.replace(/\\r?\\n/g, '<br>');\n})() }}",
+        "additionalFields": {
+          "bodyContentType": "html",
+          "toRecipients": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('To', ``, 'string') }}"
+        }
+      },
+      "id": "685ea1b4-726c-4be8-9e9f-80acb22b2bd1",
+      "name": "Draft Email",
+      "type": "n8n-nodes-base.microsoftOutlookTool",
+      "position": [
+        -704,
+        592
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "resource": "event",
+        "filters": {}
+      },
+      "id": "a04d4244-8b3d-4043-bbda-93b80c839100",
+      "name": "Get Calendar Events",
+      "type": "n8n-nodes-base.microsoftOutlookTool",
+      "position": [
+        -208,
+        592
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "resource": "event",
+        "operation": "create",
+        "calendarId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('Calendar', ``, 'string') }}"
+        },
+        "subject": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('Title', ``, 'string') }}",
+        "startDateTime": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('Start', ``, 'string') }}",
+        "endDateTime": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('End', ``, 'string') }}",
+        "additionalFields": {}
+      },
+      "id": "4f69e9a5-147f-4f42-8deb-5e1e9407637e",
+      "name": "Create Calendar Event",
+      "type": "n8n-nodes-base.microsoftOutlookTool",
+      "position": [
+        -64,
+        592
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "resource": "calendar",
+        "operation": "update",
+        "calendarId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('Calendar', ``, 'string') }}"
+        },
+        "updateFields": {}
+      },
+      "id": "ae6c9642-d160-486c-9f5d-0f74cd4241bc",
+      "name": "Edit Calendar Event",
+      "type": "n8n-nodes-base.microsoftOutlookTool",
+      "position": [
+        80,
+        592
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "const agentItems = $input.all();\nconst srcItems = $('Normalize').all();\n\nconst alertCats = ['RECRUITING', 'ACTIONABLE', 'URGENT', 'SCHEDULING'];\nconst out = [];\n\nfor (let i = 0; i < agentItems.length; i++) {\n  let data = agentItems[i].json.output ?? agentItems[i].json;\n  if (typeof data === 'string') {\n    const cleaned = data.replace(/```json\\s*/gi, '').replace(/```/g, '').trim();\n    try { data = JSON.parse(cleaned); }\n    catch (e) { data = { category: 'FYI', priority: 'normal' }; }\n  }\n\n  const category = (data.category || 'FYI').toUpperCase();\n  const alert = alertCats.includes(category);\n  const icon = data.priority === 'high' ? ':rotating_light:' : ':email:';\n\n  let slack_text = '';\n  if (alert) {\n    const previewBlock = (data.draft_preview && category !== 'RECRUITING')\n      ? `\\n\\n*Draft preview:*\\n> ${data.draft_preview}` : '';\n    const footer = category === 'RECRUITING'\n      ? '_Recruiter or hiring contact - review and reply from Outlook._'\n      : '_Draft ready in Outlook Drafts. Review and send._';\n    slack_text = `${icon} *${category}*\\n*From:* ${data.sender || 'Unknown'}\\n` +\n      `*Subject:* ${data.subject || '(no subject)'}\\n*Summary:* ${data.summary || '-'}` +\n      `${previewBlock}\\n\\n${footer}`;\n  }\n\n  const src = srcItems[i] ? srcItems[i].json : {};\n  out.push({\n    json: {\n      id: src.id || '',\n      category, priority: data.priority || 'normal', alert, slack_text,\n      sender: data.sender || '', subject: data.subject || '', summary: data.summary || ''\n    },\n    pairedItem: { item: i }\n  });\n}\n\nreturn out;"
+      },
+      "id": "36715b5c-58f4-4ce5-93e5-6b440b08bd19",
+      "name": "Parse Triage",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        -304,
+        224
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "YOUR_SLACK_WEBHOOK_URL",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "={{ $('Parse Triage').item.json.slack_text }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "75ed12f5-6dbf-47d0-aa3f-723572dd4d63",
+      "name": "Slack Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [
+        480,
+        256
+      ],
+      "typeVersion": 4.4
+    },
+    {
+      "parameters": {
+        "content": "## Email Tools\nRead messages for thread context, create and update drafts. Attached to the Agent, not on the main path.",
+        "height": 304,
+        "width": 560,
+        "color": 3
+      },
+      "id": "d0037683-0625-4d85-acd9-9a4e6889da9d",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        -896,
+        464
+      ],
+      "typeVersion": 1
+    },
+    {
+      "parameters": {
+        "resource": "draft",
+        "operation": "update",
+        "draftId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('Draft', ``, 'string') }}"
+        },
+        "updateFields": {}
+      },
+      "id": "f07ea4ae-9527-4a17-9a82-6607d95b2e0b",
+      "name": "Update Draft",
+      "type": "n8n-nodes-base.microsoftOutlookTool",
+      "position": [
+        -576,
+        592
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "content": "## Calendar Tools\nGet events, create events, edit events. The Agent only creates or edits an event once a meeting is explicitly confirmed.",
+        "height": 304,
+        "width": 624,
+        "color": 3
+      },
+      "id": "c9f74583-4131-4032-8001-41f2571f327f",
+      "name": "Sticky Note1",
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        -320,
+        464
+      ],
+      "typeVersion": 1
+    },
+    {
+      "parameters": {
+        "content": "## AI Agent + Parse Triage\nClassifies each email into exactly one of seven categories, drafts replies for ACTIONABLE / URGENT / SCHEDULING, and emits a clean category plus Slack text for the Switch.\n\nThe taxonomy lives in the Agent's system message. Edit it there, then keep the Switch outputs and alertCats in Parse Triage in sync.",
+        "height": 416,
+        "width": 1136,
+        "color": 5
+      },
+      "id": "d554dd0b-f03f-4b66-8ce5-a1b1394c1771",
+      "name": "Sticky Note2",
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        -832,
+        32
+      ],
+      "typeVersion": 1
+    },
+    {
+      "parameters": {
+        "content": "## Slack Notification\nAlerts only for RECRUITING / ACTIONABLE / URGENT / SCHEDULING. Everything else files silently.\n\nSet YOUR_SLACK_WEBHOOK_URL on the node.",
+        "height": 408,
+        "width": 520,
+        "color": 5
+      },
+      "id": "c34d423b-521f-4de1-8ba7-403257ed9410",
+      "name": "Sticky Note3",
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        320,
+        32
+      ],
+      "typeVersion": 1
+    },
+    {
+      "parameters": {
+        "content": "## Trigger\nPolls the watched Outlook folders every 45 minutes for unread mail. Folder IDs are set in the filter on Get many messages.",
+        "height": 416,
+        "width": 432,
+        "color": 4
+      },
+      "id": "00857d3f-3419-4727-b679-c77edcd45c5e",
+      "name": "Sticky Note4",
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        -1280,
+        32
+      ],
+      "typeVersion": 1
+    },
+    {
+      "parameters": {
+        "operation": "move",
+        "messageId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $json.id }}"
+        },
+        "folderId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "YOUR_JUNK_FOLDER_ID",
+          "cachedResultName": "Junk Email"
+        }
+      },
+      "id": "17f63994-00c8-405f-b147-fc3b70fb21a2",
+      "name": "Move to Junk",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "position": [
+        480,
+        816
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "content": "## Mark Read\nUniversal terminator. Marks the message read so the isRead=false filter never re-fires it. This is the only thing preventing a re-triage loop on watched move-target folders.",
+        "height": 296,
+        "width": 528,
+        "color": "#2A5719"
+      },
+      "id": "946b1202-bf9e-470b-beba-d117ff6e46b9",
+      "name": "Sticky Note5",
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        320,
+        464
+      ],
+      "typeVersion": 1
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "messageId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $('Parse Triage').item.json.id }}"
+        },
+        "updateFields": {
+          "isRead": true
+        }
+      },
+      "id": "f4e6e2d8-412d-4b36-8196-4bc8287d4c8d",
+      "name": "Mark Read",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "position": [
+        560,
+        608
+      ],
+      "typeVersion": 2,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "model": "qwen2.5:32b",
+        "options": {}
+      },
+      "id": "8ab39289-affb-486a-8a25-f00b34f5fddc",
+      "name": "Ollama qwen 2.5:32b",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "position": [
+        -1024,
+        576
+      ],
+      "typeVersion": 1
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "gpt-5.4-mini",
+          "mode": "list",
+          "cachedResultName": "gpt-5.4-mini"
+        },
+        "responsesApiEnabled": false,
+        "options": {}
+      },
+      "id": "998e4124-b86a-4955-8df6-0dc6fa2a0b92",
+      "name": "GPT 5.4 mini",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "position": [
+        -1136,
+        576
+      ],
+      "typeVersion": 1.3
+    },
+    {
+      "parameters": {
+        "content": "## LLM model A/B testing\nFour model nodes, one wired to the Agent at a time. Move the ai_languageModel connection to compare cost and quality on your own mail.",
+        "height": 304,
+        "width": 368,
+        "color": 6
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        -1280,
+        464
+      ],
+      "typeVersion": 1,
+      "id": "c4a37902-3006-4cbb-bcb6-bca194039776",
+      "name": "Sticky Note6"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "2c464cb7-0779-46e7-a885-a59b0aa560da",
+                    "leftValue": "={{ $json.category }}",
+                    "rightValue": "JUNK",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Junk"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "ab635ed1-2744-4492-bfca-f797df9712b6",
+                    "leftValue": "={{ $json.category }}",
+                    "rightValue": "VENDOR_NOISE",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Vendor"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "f5a04589-32d5-49d3-b29c-b9c48cc2f023",
+                    "leftValue": "={{ $json.category }}",
+                    "rightValue": "RECRUITING",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Recruiting"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "a1b2c3d4-0001-4000-8000-000000000001",
+                    "leftValue": "={{ $json.category }}",
+                    "rightValue": "ACTIONABLE",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  },
+                  {
+                    "id": "a1b2c3d4-0001-4000-8000-000000000002",
+                    "leftValue": "={{ $json.category }}",
+                    "rightValue": "URGENT",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  },
+                  {
+                    "id": "a1b2c3d4-0001-4000-8000-000000000003",
+                    "leftValue": "={{ $json.category }}",
+                    "rightValue": "SCHEDULING",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "or"
+              },
+              "renameOutput": true,
+              "outputKey": "Alert"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        -112,
+        176
+      ],
+      "id": "920f9441-8fb8-489e-a51a-2396e5c116b1",
+      "name": "Switch"
+    },
+    {
+      "parameters": {
+        "operation": "move",
+        "messageId": {
+          "__rl": true,
+          "value": "={{ $json.id }}",
+          "mode": "id"
+        },
+        "folderId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "YOUR_RECRUITING_FOLDER_ID",
+          "cachedResultName": "Recruiting"
+        }
+      },
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2,
+      "position": [
+        144,
+        144
+      ],
+      "id": "118ea741-8984-4fcc-b800-b5df1ad4efc1",
+      "name": "Move Recruiting"
+    },
+    {
+      "parameters": {
+        "operation": "move",
+        "messageId": {
+          "__rl": true,
+          "value": "={{ $json.id }}",
+          "mode": "id"
+        },
+        "folderId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "YOUR_VENDOR_FOLDER_ID",
+          "cachedResultName": "Vendor Notices"
+        }
+      },
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2,
+      "position": [
+        656,
+        816
+      ],
+      "id": "b3502300-c0e7-46f0-91ff-ee184a1fd3b0",
+      "name": "Move Vendor Noise"
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "claude-sonnet-4-6",
+          "mode": "list",
+          "cachedResultName": "Claude Sonnet 4.6"
+        },
+        "options": {}
+      },
+      "id": "347a5b50-b8a2-447d-a0f7-7936634e5417",
+      "name": "Sonnet 4.6",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "position": [
+        -1248,
+        576
+      ],
+      "typeVersion": 1.3
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 45
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        -1232,
+        224
+      ],
+      "id": "11e667fb-2c68-4cf9-bdaf-e3b2bd1c2c4a",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "filtersUI": {
+          "values": {
+            "filters": {
+              "custom": "(parentFolderId eq 'YOUR_INBOX_FOLDER_ID' or parentFolderId eq 'YOUR_WATCHED_FOLDER_ID_2' or parentFolderId eq 'YOUR_WATCHED_FOLDER_ID_3') and isRead eq false",
+              "readStatus": "unread"
+            }
+          }
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2,
+      "position": [
+        -1024,
+        224
+      ],
+      "id": "ad08eca6-f01a-4576-84fc-d0dbddd2f1f6",
+      "name": "Get many messages"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize Outlook messages, and drop your own contact-form mail so the agent\n// never drafts replies to it. Edit both lists, or empty them to filter nothing.\nconst EXCLUDED_SENDERS = ['noreply@yourdomain.com'];\nconst EXCLUDED_SUBJECT_PREFIXES = ['[yourdomain.com]'];\n\nreturn $input.all()\n  .map((item) => {\n    const j = item.json;\n    const f = (j.from && j.from.emailAddress) ? j.from.emailAddress : {};\n    return { json: {\n      id: j.id || '',\n      fromAddress: (f.address || '').toLowerCase(),\n      fromName: f.name || '',\n      subject: j.subject || '',\n      body: j.bodyPreview || '',\n      receivedDateTime: j.receivedDateTime || ''\n    } };\n  })\n  .filter((item) => {\n    const from = item.json.fromAddress;\n    const subject = item.json.subject.toLowerCase();\n    if (EXCLUDED_SENDERS.includes(from)) return false;\n    if (EXCLUDED_SUBJECT_PREFIXES.some((p) => subject.startsWith(p.toLowerCase()))) return false;\n    return true;\n  });"
+      },
+      "id": "n0rm4l1z-e000-4000-8000-000000000001",
+      "name": "Normalize",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        -784,
+        224
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "model": "deepseek/deepseek-v4-flash",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenRouter",
+      "typeVersion": 1,
+      "position": [
+        -1392,
+        576
+      ],
+      "id": "5d6b5209-40e8-48d5-bec2-4fdf316cdab9",
+      "name": "OpenRouter Chat Model"
+    }
+  ],
+  "connections": {
+    "AI Agent": {
+      "main": [
+        [
+          {
+            "node": "Parse Triage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Triage": {
+      "main": [
+        [
+          {
+            "node": "Switch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Messages": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Draft Email": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Calendar Events": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Calendar Event": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Edit Calendar Event": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Draft": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack Notification": {
+      "main": [
+        [
+          {
+            "node": "Mark Read",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Move to Junk": {
+      "main": [
+        []
+      ]
+    },
+    "Move Vendor Noise": {
+      "main": [
+        []
+      ]
+    },
+    "Move Recruiting": {
+      "main": [
+        [
+          {
+            "node": "Slack Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GPT 5.4 mini": {
+      "ai_languageModel": [
+        []
+      ]
+    },
+    "Switch": {
+      "main": [
+        [
+          {
+            "node": "Move to Junk",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Move Vendor Noise",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Move Recruiting",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Slack Notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark Read",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sonnet 4.6": {
+      "ai_languageModel": [
+        []
+      ]
+    },
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Get many messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get many messages": {
+      "main": [
+        [
+          {
+            "node": "Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize": {
+      "main": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenRouter Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "pinData": {},
+  "meta": {}
+}
