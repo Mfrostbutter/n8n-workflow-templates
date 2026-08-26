@@ -1,0 +1,647 @@
+{
+  "name": "Collect n8n execution telemetry into Postgres",
+  "nodes": [
+    {
+      "id": "st-zonewake",
+      "name": "ZoneWake",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "content": "### 1 · WAKE\n\nEvery 15 minutes,\nor by hand.\n\n**Config** holds the\nbase URL of the n8n\nAPI to poll.",
+        "width": 512,
+        "height": 560,
+        "color": 4
+      }
+    },
+    {
+      "id": "st-zoneindex",
+      "name": "ZoneIndex",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        528,
+        0
+      ],
+      "parameters": {
+        "content": "### 2 · INDEX\n\nWorkflow names, so a\nslow id has a label.",
+        "width": 512,
+        "height": 560,
+        "color": 5
+      }
+    },
+    {
+      "id": "st-zoneexecgrain",
+      "name": "ZoneExecGrain",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1056,
+        0
+      ],
+      "parameters": {
+        "content": "### 3 · EXECUTION GRAIN\n\nNo run data on this call, so the page stays small.\nFull coverage, cheap.",
+        "width": 720,
+        "height": 560,
+        "color": 3
+      }
+    },
+    {
+      "id": "st-zonenodegrain",
+      "name": "ZoneNodeGrain",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1792,
+        0
+      ],
+      "parameters": {
+        "content": "### 4 · NODE GRAIN, ONE AT A TIME\n\nPeak memory is one execution. Fetching a page of these\nwith run data attached is what ran the instance out of heap.",
+        "width": 928,
+        "height": 560,
+        "color": 6
+      }
+    },
+    {
+      "id": "st-zonereport",
+      "name": "ZoneReport",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2736,
+        0
+      ],
+      "parameters": {
+        "content": "### 5 · REPORT\n\nWhat landed, and\nwhether a gap opened.",
+        "width": 304,
+        "height": 560,
+        "color": 7
+      }
+    },
+    {
+      "id": "n-sched",
+      "name": "ScheduleEvery15Min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        96,
+        192
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "n-manual",
+      "name": "RunOnDemand",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        96,
+        352
+      ],
+      "parameters": {}
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "api-base-url",
+              "name": "api_base_url",
+              "value": "http://localhost:5678",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        304,
+        272
+      ],
+      "id": "cfg-api-base",
+      "name": "Config"
+    },
+    {
+      "id": "n-fwf",
+      "name": "FetchWorkflowIndex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        576,
+        192
+      ],
+      "parameters": {
+        "url": "={{ $('Config').first().json.api_base_url }}/api/v1/workflows",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "limit",
+              "value": "250"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "notes": "The API key lives in a header-auth credential, never in a parameter."
+    },
+    {
+      "id": "n-flwf",
+      "name": "FlattenWorkflows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        784,
+        192
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const rows = [];\nfor (const page of $input.all()) {\n  for (const w of page.json.data || []) rows.push({ workflow_id: w.id, name: w.name, active: !!w.active });\n}\nreturn [{ json: { batch: rows, count: rows.length } }];\n"
+      }
+    },
+    {
+      "id": "n-uwf",
+      "name": "UpsertWorkflows",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        784,
+        352
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH input AS (SELECT jsonb_array_elements($1::jsonb) AS x), ins AS (\n  INSERT INTO analytics.workflows (workflow_id, name, active)\n  SELECT x->>'workflow_id', x->>'name', (x->>'active')::boolean FROM input\n  ON CONFLICT (workflow_id) DO UPDATE\n    SET name = excluded.name, active = excluded.active, last_seen = now()\n  RETURNING 1)\nSELECT (SELECT count(*) FROM ins)::int AS workflows_upserted;",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.batch)] }}"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "n-wm",
+      "name": "ReadWatermark",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        1104,
+        192
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- The mark must not blind the collector to rows it already stored but that were\n-- still in flight. Rewind to just before the oldest unfinished execution so the\n-- upsert can close it out. Rows unfinished for over a day are treated as terminal,\n-- otherwise one crashed run stalls the mark forever.\nSELECT coalesce(\n  least(\n    (SELECT min(execution_id) FROM analytics.executions\n      WHERE status IN ('running', 'waiting', 'new')\n        AND started_at > now() - interval '24 hours') - 1,\n    (SELECT max(execution_id) FROM analytics.executions)\n  ),\n  0\n)::bigint AS watermark;",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "Rewinds to the oldest in-flight execution so it can be corrected later. A pure max(id) mark freezes anything still running when first seen."
+    },
+    {
+      "id": "n-fx",
+      "name": "FetchExecutionList",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1312,
+        192
+      ],
+      "parameters": {
+        "url": "={{ $('Config').first().json.api_base_url }}/api/v1/executions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "limit",
+              "value": "100"
+            }
+          ]
+        },
+        "options": {
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "cursor",
+                    "value": "={{ $response.body.nextCursor }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body.nextCursor || $response.body.data.some(e => Number(e.id) <= Number($('ReadWatermark').first().json.watermark)) }}",
+              "limitPagesFetched": true,
+              "maxRequests": 25
+            }
+          }
+        }
+      },
+      "notes": "Deliberately no includeData. Adding it here is what caused the out-of-memory crash: 500 executions of full run payloads in one item stream."
+    },
+    {
+      "id": "n-flx",
+      "name": "FlattenExecutions",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1520,
+        192
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Execution grain only. This page carries no run data, so it stays small: roughly\n// 200 bytes per execution against tens of kilobytes with includeData.\nconst watermark = Number($('ReadWatermark').first().json.watermark || 0);\nconst rows = [];\nfor (const page of $input.all()) {\n  for (const e of page.json.data || []) {\n    const id = Number(e.id);\n    if (id <= watermark) continue;                 // already stored\n    if (e.workflowId === $workflow.id) continue;   // never collect self\n    rows.push({\n      execution_id:        id,\n      workflow_id:         e.workflowId,\n      status:              e.status,\n      mode:                e.mode,\n      finished:            !!e.finished,\n      retry_of:            e.retryOf ?? null,\n      started_at:          e.startedAt,\n      stopped_at:          e.stoppedAt ?? null,\n      json_size_bytes:     e.jsonSizeBytes ?? null,\n      workflow_version_id: e.workflowVersionId ?? null,\n      custom_data:         e.customData ?? null,\n    });\n  }\n}\nreturn [{ json: { batch: rows, count: rows.length } }];\n"
+      }
+    },
+    {
+      "id": "n-ux",
+      "name": "UpsertExecutions",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        1520,
+        352
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH input AS (SELECT jsonb_array_elements($1::jsonb) AS x), ins AS (\n  INSERT INTO analytics.executions (\n    execution_id, workflow_id, status, mode, finished, retry_of,\n    started_at, stopped_at, json_size_bytes, workflow_version_id, custom_data)\n  SELECT (x->>'execution_id')::bigint, x->>'workflow_id', x->>'status', x->>'mode',\n         (x->>'finished')::boolean, x->>'retry_of',\n         (x->>'started_at')::timestamptz, (x->>'stopped_at')::timestamptz,\n         (x->>'json_size_bytes')::bigint, x->>'workflow_version_id',\n         CASE WHEN x->'custom_data' = 'null'::jsonb THEN NULL ELSE x->'custom_data' END\n  FROM input\n  ON CONFLICT (execution_id) DO UPDATE\n    SET status = excluded.status, finished = excluded.finished,\n        stopped_at = excluded.stopped_at, json_size_bytes = excluded.json_size_bytes,\n        collected_at = now()\n  RETURNING 1)\nSELECT (SELECT count(*) FROM ins)::int AS executions_upserted;",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.batch)] }}"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "One query for the whole batch. The parameter is a single-element array, which binds the JSON intact."
+    },
+    {
+      "id": "n-pend",
+      "name": "SelectPendingExecutions",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        1840,
+        192
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Newest first: recent analytics stay complete, and a long tail on a busy instance\n-- lags rather than starving the useful end. Change the ORDER BY, or add\n-- \"AND status <> 'success'\", to collect node grain only where it earns its keep.\nSELECT e.execution_id\nFROM analytics.executions e\nWHERE NOT EXISTS (SELECT 1 FROM analytics.node_runs n WHERE n.execution_id = e.execution_id)\n  AND e.status NOT IN ('running', 'waiting', 'new')\nORDER BY e.execution_id DESC\nLIMIT 20;",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "Executions with no node rows yet. Capped per pass, so the backlog drains over several runs instead of in one heap-breaking gulp."
+    },
+    {
+      "id": "n-split",
+      "name": "SplitPendingOneAtATime",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        2048,
+        192
+      ],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "notes": "batchSize 1 on purpose. This is the memory ceiling of the whole workflow."
+    },
+    {
+      "id": "n-fone",
+      "name": "FetchOneExecution",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2256,
+        352
+      ],
+      "parameters": {
+        "url": "={{ $('Config').first().json.api_base_url }}/api/v1/executions/{{ $json.execution_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "includeData",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000,
+      "notes": "A pruned or deleted execution 404s here. continueRegularOutput keeps the loop alive; the next node records it as unavailable."
+    },
+    {
+      "id": "n-fone-fl",
+      "name": "FlattenOneExecutionNodes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2464,
+        352
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// One execution at a time. Peak memory is this single payload, not the whole page.\nconst e = $input.first().json;\nconst id = Number(e.id ?? $('SplitPendingOneAtATime').first().json.execution_id);\nconst rows = [];\n\nconst runData = e?.data?.resultData?.runData;\nif (!runData) {\n  // Pruned, deleted, or a 404. Record that node grain is unavailable so this\n  // execution stops coming back as pending on every future pass.\n  rows.push({ execution_id: id, node_name: '(unavailable)', run_index: 0, node_type: null,\n              execution_status: 'unavailable', execution_time_ms: null, started_at: null,\n              previous_node: null, items_out: null,\n              error_message: 'run data not returned by the API' });\n} else {\n  const typeByName = {};\n  for (const n of e.workflowData?.nodes || []) typeByName[n.name] = n.type;\n  for (const [nodeName, runs] of Object.entries(runData)) {\n    (runs || []).forEach((r, runIndex) => {\n      const main = r?.data?.main?.[0];\n      rows.push({\n        execution_id:      id,\n        node_name:         nodeName,\n        run_index:         runIndex,\n        node_type:         typeByName[nodeName] ?? null,\n        execution_status:  r?.executionStatus ?? null,\n        execution_time_ms: Number.isFinite(r?.executionTime) ? r.executionTime : null,\n        started_at:        r?.startTime ? new Date(r.startTime).toISOString() : null,\n        previous_node:     r?.source?.[0]?.previousNode ?? null,\n        items_out:         Array.isArray(main) ? main.length : null,\n        error_message:     r?.error?.message ? String(r.error.message).slice(0, 500) : null,\n      });\n    });\n  }\n}\nreturn [{ json: { batch: rows, count: rows.length, execution_id: id } }];\n"
+      },
+      "notes": "Emits a placeholder row when run data is missing, so an unavailable execution stops returning as pending forever."
+    },
+    {
+      "id": "n-un",
+      "name": "UpsertNodeRuns",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        2464,
+        192
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH input AS (SELECT jsonb_array_elements($1::jsonb) AS x), ins AS (\n  INSERT INTO analytics.node_runs (\n    execution_id, node_name, run_index, node_type, execution_status,\n    execution_time_ms, started_at, previous_node, items_out, error_message)\n  SELECT (x->>'execution_id')::bigint, x->>'node_name', (x->>'run_index')::int,\n         x->>'node_type', x->>'execution_status', (x->>'execution_time_ms')::int,\n         (x->>'started_at')::timestamptz, x->>'previous_node',\n         (x->>'items_out')::int, x->>'error_message'\n  FROM input\n  ON CONFLICT (execution_id, node_name, run_index) DO UPDATE\n    SET execution_status = excluded.execution_status,\n        execution_time_ms = excluded.execution_time_ms,\n        items_out = excluded.items_out, error_message = excluded.error_message\n  RETURNING 1)\nSELECT (SELECT count(*) FROM ins)::int AS node_runs_upserted;",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.batch)] }}"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "Loops back to the splitter. node_runs references executions, which the previous zone already stored."
+    },
+    {
+      "id": "n-rep",
+      "name": "ReportCollection",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        2832,
+        192
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM analytics.v_collector_health;",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "Branches off the execution-grain upsert, so it reports even on a pass with no node-grain backlog."
+    },
+    {
+      "id": "st-ov",
+      "name": "StickyOverview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -528
+      ],
+      "parameters": {
+        "content": "## n8n execution telemetry into Postgres, at two grains\n\nPolls this instance's own API and stores every execution, plus every node run inside it, in an analytics schema. Answers what the built-in Insights summary cannot: which workflow is slow, **which node inside it** is slow, and who is actually using it.\n\n**Why two phases, and not one.** Version one fetched pages with `includeData=true` and flattened both grains from the same item stream. It crashed the node with an out-of-memory error. Run payloads on the instance this was built against averaged 49 KB and peaked at 3.6 MB, against a container heap ceiling of about 1 GB, and every node hop copies the items. So: execution grain from the cheap list call with no run data, then node grain **one execution at a time** through a `batchSize: 1` loop, capped per pass. Peak memory is now one execution instead of five hundred.\n**Why store it at all.** n8n prunes execution data (`EXECUTIONS_DATA_MAX_AGE`, two weeks by default). n8n is not a historian, so this table is the only long-term record and the sweep has to run well inside the prune window. Node grain especially: once an execution is pruned there is nothing left to backfill from.\n**One query per batch, not per row.** Each upsert passes the whole batch as a single bound parameter and unnests it in SQL. The help text says comma-separated list, which holds for a literal string, but an expression returning a single-element array binds the JSON intact.\n**Every upsert returns exactly one row**, so an empty batch still produces a count. A node handed zero items never runs, and the chain would stop silently on the first quiet pass.\n**It writes, so the role is scoped.** `n8n_analytics` has SELECT, INSERT and UPDATE on this schema and nothing else: no DELETE, no TRUNCATE, no access to `ops`. Verify those four boundaries on your own database rather than assuming them.",
+        "width": 3040,
+        "height": 512,
+        "color": 7
+      }
+    },
+    {
+      "id": "st-script",
+      "name": "StickyReadingOutput",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        576
+      ],
+      "parameters": {
+        "content": "## Reading the output\n\n| View | Answers |\n|---|---|\n| `v_workflow_daily` | runs, failures, failure_pct, in_flight, p50/p95/max latency, average payload size |\n| `v_slow_nodes` | per node: runs, avg, p95, total ms, **pct_of_workflow_time** |\n| `v_latency_by_version` | latency grouped by `workflowVersionId`: did my edit make it slower |\n| `v_usage_by_mode` | runs by trigger mode per day: adoption, not just volume |\n| `v_collector_health` | high water mark, last collected time, rows at each grain |\n\n`pct_of_workflow_time` is the one that ends arguments, because it names the node holding the stopwatch. On the instance this was built against it put the model nodes at 90 percent or more of wall clock in every AI workflow, and a whole document extraction chain under 3 percent.\n\n**Latency here is wall clock**, `stoppedAt - startedAt`. A workflow waiting on a human or a Wait node reads as slow and is not. Node grain is what separates thinking from waiting.\n\n**For the commercial conversation.** Per-workflow and per-mode counts are the utilisation evidence. An instance at a fraction of its quota looks like a licensing problem in a spreadsheet and like an adoption problem in this table, and the table is the one that tells you which workflows to go and help.",
+        "width": 1512,
+        "height": 624,
+        "color": 7
+      }
+    },
+    {
+      "id": "st-ops",
+      "name": "StickyOperatingNotes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1528,
+        576
+      ],
+      "parameters": {
+        "content": "## Operating it\n\n**It skips its own workflow, and that is correctness.** Its own execution is in flight while it reads the list, so it would store itself as `running`. Worse, with `saveDataSuccessExecution: none` n8n **deletes the record on success**, so that row is then orphaned: permanently unfinished, permanently anchoring the rewind. Measured before the fix, not theorised.\n\n**It saves no data on success**, everything on error. Otherwise every pass stores every payload it just fetched.\n\n**Node grain lags on purpose.** 20 executions per pass, newest first. The recent end stays complete and a long tail lags rather than starving the useful end. To collect node grain only where it pays, add `AND status <> 'success'` to the pending query.\n\n**Do not count in-flight runs as failures.** The first `v_workflow_daily` counted anything not `success` as a fault, so every pass looked broken.\n\n**Gaps in execution ids are normal.** Deleting a workflow takes its executions with it, and a pruned execution records a single `(unavailable)` node row so it stops coming back as pending.\n\n**Backfill** by raising the pending `LIMIT` and running by hand, watching memory. Every write is an upsert, so a re-run costs time and changes nothing.\n\n**In production, give it its own database**, not a second schema beside operational data.",
+        "width": 1512,
+        "height": 624,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "ScheduleEvery15Min": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "RunOnDemand": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "FetchWorkflowIndex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FetchWorkflowIndex": {
+      "main": [
+        [
+          {
+            "node": "FlattenWorkflows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FlattenWorkflows": {
+      "main": [
+        [
+          {
+            "node": "UpsertWorkflows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "UpsertWorkflows": {
+      "main": [
+        [
+          {
+            "node": "ReadWatermark",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ReadWatermark": {
+      "main": [
+        [
+          {
+            "node": "FetchExecutionList",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FetchExecutionList": {
+      "main": [
+        [
+          {
+            "node": "FlattenExecutions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FlattenExecutions": {
+      "main": [
+        [
+          {
+            "node": "UpsertExecutions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "UpsertExecutions": {
+      "main": [
+        [
+          {
+            "node": "SelectPendingExecutions",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "ReportCollection",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SelectPendingExecutions": {
+      "main": [
+        [
+          {
+            "node": "SplitPendingOneAtATime",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SplitPendingOneAtATime": {
+      "main": [
+        [],
+        [
+          {
+            "node": "FetchOneExecution",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FetchOneExecution": {
+      "main": [
+        [
+          {
+            "node": "FlattenOneExecutionNodes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FlattenOneExecutionNodes": {
+      "main": [
+        [
+          {
+            "node": "UpsertNodeRuns",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "UpsertNodeRuns": {
+      "main": [
+        [
+          {
+            "node": "SplitPendingOneAtATime",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveExecutionProgress": false
+  },
+  "pinData": {},
+  "meta": {}
+}
