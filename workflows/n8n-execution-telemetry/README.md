@@ -40,13 +40,13 @@ SelectPendingExecutions → SplitPendingOneAtATime   ReportCollection
 | Credential | Type | Used by |
 |---|---|---|
 | n8n API | **Header Auth** — name `X-N8N-API-KEY`, value your API key | `FetchWorkflowIndex`, `FetchExecutionList`, `FetchOneExecution` |
-| Analytics writer | **Postgres** — connect as the `n8n_analytics` role created by the schema | the five Postgres nodes |
+| Analytics writer | **Postgres** — connect as the `n8n_analytics` role created by the schema | the six Postgres nodes |
 
 ## Setup
 
 1. **Create the schema.** `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f sql/analytics-schema.sql`, then set a real password on the `n8n_analytics` role and grant it `CONNECT` on the database (last line of the file).
 2. **Import** `workflow.json`.
-3. **Attach credentials** (none are bundled). The three HTTP Request nodes take the Header Auth credential; the five Postgres nodes take the Postgres one.
+3. **Attach credentials** (none are bundled). The three HTTP Request nodes take the Header Auth credential; the six Postgres nodes take the Postgres one.
 4. **Set `api_base_url` in the `Config` node.** Default is `http://localhost:5678`. This is the address *the n8n container itself* uses to reach the API, which is not always the address in your browser. In Docker Compose it is usually `http://n8n:5678`; behind a reverse proxy, your public URL.
 5. **Run it once by hand** with `RunOnDemand`. `ReportCollection` returns the collector health row: rows at each grain, high water mark, last collected time.
 6. **Activate.** The first few passes backfill node grain 20 executions at a time.
